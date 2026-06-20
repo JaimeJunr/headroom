@@ -100,6 +100,14 @@ _CODE_PATTERNS = {
         re.compile(r"^\s*@\w+"),  # annotations
         re.compile(r"^\s*package\s+[\w.]+;"),
     ],
+    "groovy": [
+        re.compile(r"^\s*def\s+\w+"),
+        re.compile(r"^\s*trait\s+\w+"),
+        re.compile(r"^\s*class\s+\w+Controller\b"),
+        re.compile(r"\bgrails\.\w+"),
+        re.compile(r"->\s*\{"),
+        re.compile(r"\bprintln\b"),
+    ],
 }
 
 # Log/build output patterns

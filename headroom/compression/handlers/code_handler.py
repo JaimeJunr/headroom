@@ -173,6 +173,13 @@ _STRUCTURAL_NODE_TYPES: dict[str, set[str]] = {
         "interface_declaration",
         "annotation",
     },
+    "groovy": {
+        "command",
+        "block",
+        "decorate",
+        "unit",
+        "func",
+    },
 }
 
 # Regex patterns for fallback detection
@@ -211,6 +218,12 @@ _SIGNATURE_PATTERNS: dict[str, list[re.Pattern[str]]] = {
         re.compile(r"^\s*(public\s+)?(class|interface|enum)\s+\w+", re.MULTILINE),
         re.compile(r"^\s*@\w+(\([^)]*\))?\s*$", re.MULTILINE),
     ],
+    "groovy": [
+        re.compile(r"^\s*def\s+\w+\s*\([^)]*\)\s*\{", re.MULTILINE),
+        re.compile(r"^\s*(void|String|Integer|Long|Boolean|List|Map)\s+\w+\s*\([^)]*\)", re.MULTILINE),
+        re.compile(r"^\s*(class|trait|interface)\s+\w+", re.MULTILINE),
+        re.compile(r"^\s*@\w+(\([^)]*\))?\s*$", re.MULTILINE),
+    ],
 }
 
 # Body child node types for container definitions (classes, impls,
@@ -238,6 +251,7 @@ _LANGUAGE_MARKERS: dict[str, list[str]] = {
     "go": ["func ", "package ", "import (", "type "],
     "rust": ["fn ", "let mut", "impl ", "pub fn", "use "],
     "java": ["public class", "private ", "protected ", "void "],
+    "groovy": ["def ", "trait ", "class ", "grails.", "println"],
 }
 
 # Import patterns for fallback
@@ -248,6 +262,7 @@ _IMPORT_PATTERNS: dict[str, re.Pattern[str]] = {
     "go": re.compile(r'^\s*import\s+(\(|")', re.MULTILINE),
     "rust": re.compile(r"^\s*use\s+\w+", re.MULTILINE),
     "java": re.compile(r"^\s*import\s+[\w.]+;", re.MULTILINE),
+    "groovy": re.compile(r"^\s*(import|package)\s+[\w.*]+", re.MULTILINE),
 }
 
 
