@@ -207,6 +207,42 @@ def generate_go_code(n_functions: int = 3) -> str:
     return "\n".join(lines)
 
 
+def generate_groovy_code(n_methods: int = 5) -> str:
+    """Generate Groovy/Grails-style code for testing."""
+    lines = [
+        "package com.example.book",
+        "",
+        "import grails.rest.RestfulController",
+        "import grails.gorm.transactions.Transactional",
+        "",
+        "@Transactional",
+        "class BookController extends RestfulController<Book> {",
+        "    static responseFormats = ['json', 'xml']",
+        "",
+    ]
+
+    for i in range(n_methods):
+        lines.extend(
+            [
+                f"    def action{i}(Long id) {{",
+                f"        def entity = Book.get(id)",
+                "        if (!entity) {",
+                "            respond status: 404",
+                "            return",
+                "        }",
+                "        def details = loadDetails(entity)",
+                "        def enriched = enrich(entity, details)",
+                "        log.info(\"processed ${id}\")",
+                "        respond enriched",
+                "    }",
+                "",
+            ]
+        )
+
+    lines.append("}")
+    return "\n".join(lines)
+
+
 # =============================================================================
 # TestCodeCompressorConfig
 # =============================================================================
@@ -380,6 +416,36 @@ func main() {
 """
         lang, confidence = detect_language(code)
         assert lang == CodeLanguage.GO
+        assert confidence > 0.3
+
+    def test_detect_groovy_language(self):
+        """Groovy language is detected from Grails-style code patterns."""
+
+        code = generate_groovy_code(2)
+        lang, confidence = detect_language(code)
+        assert lang == CodeLanguage.GROOVY
+        assert confidence > 0.3
+
+    def test_detect_groovy_over_java(self):
+        """Groovy def/trait patterns win over Java class detection."""
+
+        code = """
+package com.example
+
+import grails.rest.RestfulController
+
+trait Auditable {
+    void audit(String action)
+}
+
+class BookController extends RestfulController {
+    def index() {
+        respond Book.list()
+    }
+}
+"""
+        lang, confidence = detect_language(code)
+        assert lang == CodeLanguage.GROOVY
         assert confidence > 0.3
 
 
@@ -750,6 +816,28 @@ class TestTreeSitterIntegration:
         assert result.compression_ratio < 1.0
         assert result.syntax_valid is True
         assert result.language == CodeLanguage.JAVASCRIPT
+
+    @pytest.mark.skipif(not TREE_SITTER_INSTALLED, reason="tree-sitter not installed")
+    def test_actual_groovy_compression(self):
+        """Test actual compression of Groovy/Grails code."""
+        config = CodeCompressorConfig(
+            min_tokens_for_compression=10,
+            enable_ccr=False,
+            max_body_lines=3,
+        )
+        compressor = CodeAwareCompressor(config)
+        code = generate_groovy_code(5)
+
+        result = compressor.compress(code, language="groovy")
+
+        assert result.compression_ratio < 1.0
+        assert result.syntax_valid is True
+        assert result.language == CodeLanguage.GROOVY
+        assert "package com.example.book" in result.compressed
+        assert "import grails.rest.RestfulController" in result.compressed
+        assert "class BookController" in result.compressed
+        assert "def action0" in result.compressed
+        assert "lines omitted" in result.compressed
 
     def test_actual_go_compression(self):
         """Test Go code is processed (compression may fall back due to nested structures)."""

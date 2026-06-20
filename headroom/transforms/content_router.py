@@ -1920,6 +1920,7 @@ class ContentRouter(Transform):
                             "go",
                             "rust",
                             "java",
+                            "groovy",
                             "c",
                             "cpp",
                         ]

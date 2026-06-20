@@ -1066,6 +1066,7 @@ class StructuralExtractor(BaseFeatureExtractor):
         "javascript",
         "typescript",
         "java",
+        "groovy",
         "c",
         "cpp",
         "csharp",

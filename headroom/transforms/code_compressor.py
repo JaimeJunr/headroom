@@ -16,7 +16,7 @@ Supported Languages (Tier 1):
 - Python, JavaScript, TypeScript
 
 Supported Languages (Tier 2):
-- Go, Rust, Java, C, C++
+- Go, Rust, Java, Groovy, C, C++
 
 Compression Strategy:
 1. Parse code into AST using tree-sitter
@@ -129,7 +129,7 @@ def _get_parser(language: str) -> Any:
         except Exception as e:
             raise ValueError(
                 f"Language '{language}' is not supported by tree-sitter. "
-                f"Supported: python, javascript, typescript, go, rust, java, c, cpp. "
+                f"Supported: python, javascript, typescript, go, rust, java, groovy, c, cpp. "
                 f"Error: {e}"
             ) from e
 
@@ -181,6 +181,7 @@ class CodeLanguage(Enum):
     GO = "go"
     RUST = "rust"
     JAVA = "java"
+    GROOVY = "groovy"
     C = "c"
     CPP = "cpp"
     UNKNOWN = "unknown"
@@ -294,6 +295,17 @@ _LANG_CONFIGS: dict[CodeLanguage, LangConfig] = {
         uses_colon_after_signature=False,
         package_node="package_declaration",
         detection_hints=("public ", "private ", "protected ", "class ", "interface "),
+    ),
+    CodeLanguage.GROOVY: LangConfig(
+        import_nodes=frozenset(),  # Groovy usa AST command/unit — extração dedicada
+        function_nodes=frozenset(),
+        class_nodes=frozenset(),
+        type_nodes=frozenset(),
+        body_node_types=frozenset({"block"}),
+        decorator_node=None,
+        comment_prefix="//",
+        uses_colon_after_signature=False,
+        detection_hints=("def ", "trait ", "class ", "grails.", "println"),
     ),
     CodeLanguage.C: LangConfig(
         import_nodes=frozenset({"preproc_include"}),
@@ -496,6 +508,14 @@ _LANGUAGE_PREFILTER: dict[CodeLanguage, list[re.Pattern[str]]] = {
         re.compile(r"^\s*(public|private|protected)\s+(class|interface|enum)", re.MULTILINE),
         re.compile(r"^\s*package\s+[\w.]+;", re.MULTILINE),
     ],
+    CodeLanguage.GROOVY: [
+        re.compile(r"^\s*def\s+\w+", re.MULTILINE),
+        re.compile(r"^\s*trait\s+\w+", re.MULTILINE),
+        re.compile(r"^\s*class\s+\w+Controller\b", re.MULTILINE),
+        re.compile(r"\bgrails\.\w+", re.MULTILINE),
+        re.compile(r"->\s*\{", re.MULTILINE),
+        re.compile(r"\bprintln\b", re.MULTILINE),
+    ],
     CodeLanguage.C: [
         re.compile(r"^\s*#include\s*[<\"]", re.MULTILINE),
         re.compile(r"^\s*(int|void|char|float|double)\s+\w+\s*\(", re.MULTILINE),
@@ -560,17 +580,38 @@ def detect_language(code: str) -> tuple[CodeLanguage, float]:
         if candidates[CodeLanguage.CPP] >= 2:
             candidates[CodeLanguage.C] = 0
 
+    # Disambiguation: Groovy vs Java (both use class/import/package)
+    if CodeLanguage.GROOVY in candidates and CodeLanguage.JAVA in candidates:
+        if candidates[CodeLanguage.GROOVY] >= candidates[CodeLanguage.JAVA]:
+            candidates[CodeLanguage.JAVA] = 0
+        elif re.search(r"^\s*def\s+\w+", sample, re.MULTILINE) or "trait " in sample:
+            candidates[CodeLanguage.JAVA] = 0
+
+    # Disambiguation: Groovy vs Python (both use def)
+    if CodeLanguage.GROOVY in candidates and CodeLanguage.PYTHON in candidates:
+        if re.search(r"^\s*def\s+\w+[^{]*\{", sample, re.MULTILINE):
+            candidates[CodeLanguage.PYTHON] = 0
+        elif re.search(r"^\s*def\s+\w+\([^)]*\)\s*->", sample, re.MULTILINE):
+            candidates[CodeLanguage.GROOVY] = 0
+        elif re.search(r"^\s*from\s+\w+\s+import", sample, re.MULTILINE):
+            candidates[CodeLanguage.GROOVY] = 0
+        elif "trait " in sample or "grails." in sample:
+            candidates[CodeLanguage.PYTHON] = 0
+        elif candidates[CodeLanguage.PYTHON] > candidates[CodeLanguage.GROOVY]:
+            candidates[CodeLanguage.GROOVY] = 0
+
     # Phase 2: If tree-sitter available, parse with candidates and pick fewest errors
     if _check_tree_sitter_available():
         best_lang = CodeLanguage.UNKNOWN
         min_errors = float("inf")
+        best_prefilter_score = -1
         best_node_count = 0
         code_bytes = bytes(code[:10000], "utf-8")
 
         # Sort candidates by pre-filter score (try most likely first)
         sorted_candidates = sorted(candidates.items(), key=lambda x: x[1], reverse=True)
 
-        for lang, _prefilter_score in sorted_candidates:
+        for lang, prefilter_score in sorted_candidates:
             if lang == CodeLanguage.UNKNOWN or candidates.get(lang, 0) == 0:
                 continue
             try:
@@ -579,12 +620,20 @@ def detect_language(code: str) -> tuple[CodeLanguage, float]:
                 error_count = _count_error_nodes(tree.root_node)
                 node_count = tree.root_node.child_count
 
-                # Prefer: fewest errors, then most top-level nodes (richer parse)
+                # Prefer: fewest errors, then higher pre-filter score, then richer parse
                 if error_count < min_errors or (
-                    error_count == min_errors and node_count > best_node_count
+                    error_count == min_errors
+                    and (
+                        prefilter_score > best_prefilter_score
+                        or (
+                            prefilter_score == best_prefilter_score
+                            and node_count > best_node_count
+                        )
+                    )
                 ):
                     min_errors = error_count
                     best_lang = lang
+                    best_prefilter_score = prefilter_score
                     best_node_count = node_count
             except (ValueError, ImportError):
                 continue
@@ -1134,7 +1183,11 @@ class CodeAwareCompressor(Transform):
 
         # Extract structure using data-driven language config
         lang_config = _LANG_CONFIGS.get(language)
-        if lang_config:
+        if language == CodeLanguage.GROOVY:
+            structure = self._extract_groovy_structure(
+                root, code, body_limits, analysis
+            )
+        elif lang_config:
             structure = self._extract_structure(
                 root, code, language, lang_config, body_limits, analysis
             )
@@ -1153,6 +1206,208 @@ class CodeAwareCompressor(Transform):
                     symbol_scores[short] = score
 
         return compressed, structure, symbol_scores
+
+    # =========================================================================
+    # Groovy-specific extraction (tree-sitter-groovy uses command/unit/block AST)
+    # =========================================================================
+
+    def _extract_groovy_structure(
+        self,
+        root: Any,
+        code: str,
+        body_limits: dict[str, int],
+        analysis: _SymbolAnalysis,
+    ) -> CodeStructure:
+        """Extract and compress Groovy/Grails source using command/unit/block AST."""
+        structure = CodeStructure()
+        lang_config = _LANG_CONFIGS[CodeLanguage.GROOVY]
+        children = list(root.children)
+        idx = 0
+
+        while idx < len(children):
+            node = children[idx]
+            if node.type != "command":
+                idx += 1
+                continue
+
+            if _groovy_has_decorator(node):
+                decorators = _groovy_collect_decorators(node, code)
+                if idx + 1 < len(children) and _groovy_is_type_command(children[idx + 1], code):
+                    compressed = self._compress_groovy_type_command(
+                        children[idx + 1],
+                        code,
+                        body_limits,
+                        analysis,
+                        lang_config,
+                        leading_decorators=decorators,
+                    )
+                    structure.class_definitions.append(compressed)
+                    idx += 2
+                    continue
+                structure.decorators.extend(decorators)
+                idx += 1
+                continue
+
+            if _groovy_is_import_command(node, code):
+                structure.imports.append(_get_node_text(node, code).strip())
+            elif _groovy_is_type_command(node, code):
+                structure.class_definitions.append(
+                    self._compress_groovy_type_command(
+                        node, code, body_limits, analysis, lang_config
+                    )
+                )
+            elif _groovy_is_method_command(node, code):
+                structure.function_signatures.append(
+                    self._compress_groovy_braced_definition(
+                        node, code, body_limits, analysis, lang_config
+                    )
+                )
+            else:
+                text = _get_node_text(node, code).strip()
+                if text:
+                    structure.top_level_code.append(text)
+
+            idx += 1
+
+        return structure
+
+    def _compress_groovy_type_command(
+        self,
+        node: Any,
+        code: str,
+        body_limits: dict[str, int],
+        analysis: _SymbolAnalysis,
+        lang_config: LangConfig,
+        leading_decorators: list[str] | None = None,
+    ) -> str:
+        """Compress a Groovy class/trait/interface/enum while preserving members."""
+        block = _groovy_find_child(node, "block")
+        if block is None:
+            return _get_node_text(node, code).strip()
+
+        block_text = _get_node_text(block, code)
+        if "{" not in block_text:
+            return _get_node_text(node, code).strip()
+
+        open_brace: Any | None = None
+        close_brace: Any | None = None
+        for child in block.children:
+            if child.type == "{":
+                open_brace = child
+            elif child.type == "}":
+                close_brace = child
+
+        if open_brace is not None:
+            header_lines = code.split("\n")[node.start_point[0] : open_brace.start_point[0] + 1]
+            header = "\n".join(header_lines).rstrip()
+        else:
+            header = _get_node_text(node, code).strip()
+
+        if close_brace is not None:
+            footer_lines = code.split("\n")[close_brace.start_point[0] : node.end_point[0] + 1]
+            footer = "\n".join(footer_lines).rstrip()
+        else:
+            footer = "}"
+
+        body_parts: list[str] = []
+        in_body = False
+        for child in block.children:
+            if child.type == "{":
+                in_body = True
+                continue
+            if child.type == "}":
+                break
+            if not in_body or child.type != "command":
+                continue
+
+            if _groovy_is_method_command(child, code):
+                body_parts.append(
+                    self._compress_groovy_braced_definition(
+                        child, code, body_limits, analysis, lang_config
+                    )
+                )
+            elif _groovy_is_type_command(child, code):
+                body_parts.append(
+                    self._compress_groovy_type_command(
+                        child, code, body_limits, analysis, lang_config
+                    )
+                )
+            else:
+                text = _groovy_node_lines(child, code)
+                if text.strip():
+                    body_parts.append(text)
+
+        parts: list[str] = []
+        if leading_decorators:
+            parts.extend(leading_decorators)
+        parts.append(header)
+        parts.extend(body_parts)
+        parts.append(footer)
+        return "\n".join(parts)
+
+    def _compress_groovy_braced_definition(
+        self,
+        node: Any,
+        code: str,
+        body_limits: dict[str, int],
+        analysis: _SymbolAnalysis,
+        lang_config: LangConfig,
+    ) -> str:
+        """Compress a Groovy method/command with a braced body."""
+        block = _groovy_find_child(node, "block")
+        if block is None:
+            return _groovy_node_lines(node, code)
+
+        func_name = _groovy_definition_name(node, code)
+        body_limit = _get_body_limit(func_name, body_limits, self.config.max_body_lines)
+
+        code_lines = code.split("\n")
+        node_start = node.start_point[0]
+        node_end = node.end_point[0]
+        block_start = block.start_point[0]
+        open_brace_line = block_start
+        for child in block.children:
+            if child.type == "{":
+                open_brace_line = child.start_point[0]
+                break
+
+        header_lines = code_lines[node_start : open_brace_line + 1]
+        close_brace_line = node_end
+        for child in block.children:
+            if child.type == "}":
+                close_brace_line = child.start_point[0]
+                break
+        footer_lines = code_lines[close_brace_line : close_brace_line + 1]
+
+        body_commands: list[str] = []
+        in_body = False
+        for child in block.children:
+            if child.type == "{":
+                in_body = True
+                continue
+            if child.type == "}":
+                break
+            if in_body and child.type == "command":
+                text = _groovy_node_lines(child, code)
+                if text.strip():
+                    body_commands.append(text)
+
+        if len(body_commands) <= body_limit:
+            return _groovy_node_lines(node, code)
+
+        kept = body_commands[:body_limit]
+        omitted = len(body_commands) - len(kept)
+        indent = _detect_indent([line for cmd in kept for line in cmd.split("\n") if line.strip()])
+
+        parts = header_lines + kept
+        if omitted > 0:
+            parts.append(
+                _make_omitted_comment(
+                    func_name, omitted, indent, lang_config.comment_prefix, analysis
+                )
+            )
+        parts.extend(footer_lines)
+        return "\n".join(parts)
 
     # =========================================================================
     # Unified structure extraction (data-driven, replaces per-language methods)
@@ -1673,7 +1928,14 @@ class CodeAwareCompressor(Transform):
 
         # Imports first
         if structure.imports:
-            parts.extend(structure.imports)
+            for i, imp in enumerate(structure.imports):
+                parts.append(imp)
+                if (
+                    i + 1 < len(structure.imports)
+                    and imp.lstrip().startswith("package ")
+                    and structure.imports[i + 1].lstrip().startswith("import ")
+                ):
+                    parts.append("")
             parts.append("")
 
         # Type definitions
@@ -1704,7 +1966,10 @@ class CodeAwareCompressor(Transform):
         while parts and not parts[-1].strip():
             parts.pop()
 
-        return "\n".join(parts)
+        result = "\n".join(parts)
+        if result and not result.endswith("\n"):
+            result += "\n"
+        return result
 
     def _verify_syntax(self, code: str, language: CodeLanguage) -> bool:
         """Verify that code is syntactically valid.
@@ -2004,6 +2269,135 @@ def _has_syntax_issues(node: Any) -> bool:
         if _has_syntax_issues(child):
             return True
     return False
+
+
+# Groovy tree-sitter usa nós command/unit/block em vez de class_declaration etc.
+_GROOVY_TYPE_DECL_KEYWORDS = frozenset({"class", "interface", "trait", "enum"})
+_GROOVY_NON_METHOD_UNITS = frozenset(
+    {
+        "package",
+        "import",
+        "static",
+        "return",
+        "if",
+        "for",
+        "while",
+        "switch",
+        "try",
+        "catch",
+        "finally",
+        "throw",
+        "new",
+        "break",
+        "continue",
+    }
+)
+
+
+def _groovy_node_lines(node: Any, code: str) -> str:
+    """Extract Groovy node text preserving indentation."""
+    code_lines = code.split("\n")
+    start_line = node.start_point[0]
+    end_line_exclusive = code[: node.end_byte].count("\n")
+    if end_line_exclusive <= start_line:
+        end_line_exclusive = start_line + 1
+    return "\n".join(code_lines[start_line:end_line_exclusive])
+
+
+def _groovy_find_child(node: Any, node_type: str) -> Any | None:
+    for child in node.children:
+        if child.type == node_type:
+            return child
+    return None
+
+
+def _groovy_first_unit_text(node: Any, code: str) -> str | None:
+    for child in node.children:
+        if child.type == "unit":
+            return _get_node_text(child, code).strip()
+    return None
+
+
+def _groovy_has_decorator(node: Any) -> bool:
+    return any(child.type == "decorate" for child in node.children)
+
+
+def _groovy_collect_decorators(node: Any, code: str) -> list[str]:
+    decorators: list[str] = []
+    for child in node.children:
+        if child.type == "decorate":
+            text = _get_node_text(child, code).strip()
+            if text:
+                decorators.append(text)
+    return decorators
+
+
+def _groovy_is_import_command(node: Any, code: str) -> bool:
+    first = _groovy_first_unit_text(node, code)
+    return first in ("package", "import") if first else False
+
+
+def _groovy_is_type_command(node: Any, code: str) -> bool:
+    first = _groovy_first_unit_text(node, code)
+    return first in _GROOVY_TYPE_DECL_KEYWORDS if first else False
+
+
+def _groovy_is_method_command(node: Any, code: str) -> bool:
+    if node.type != "command" or _groovy_find_child(node, "block") is None:
+        return False
+
+    first = _groovy_first_unit_text(node, code)
+    if not first:
+        return False
+    if first == "def":
+        return True
+    if first in _GROOVY_TYPE_DECL_KEYWORDS or first in _GROOVY_NON_METHOD_UNITS:
+        return False
+
+    block = _groovy_find_child(node, "block")
+    if block is None:
+        return False
+
+    for child in block.children:
+        if child.type in ("unit", "func"):
+            return True
+    return False
+
+
+def _groovy_definition_name(node: Any, code: str) -> str | None:
+    first = _groovy_first_unit_text(node, code)
+    if first == "def":
+        block = _groovy_find_child(node, "block")
+        if block is None:
+            return None
+        for child in block.children:
+            if child.type == "func":
+                for sub in child.children:
+                    if sub.type == "identifier":
+                        text = sub.text
+                        return text.decode("utf-8") if isinstance(text, bytes) else str(text)
+            if child.type == "unit":
+                unit_text = _get_node_text(child, code).strip()
+                name = unit_text.split("(")[0].strip()
+                if name:
+                    return name
+        return None
+
+    block = _groovy_find_child(node, "block")
+    if block is None:
+        return None
+    for child in block.children:
+        if child.type == "func":
+            for sub in child.children:
+                if sub.type == "identifier":
+                    text = sub.text
+                    return text.decode("utf-8") if isinstance(text, bytes) else str(text)
+        if child.type == "unit":
+            unit_text = _get_node_text(child, code).strip()
+            name = unit_text.split("(")[0].strip()
+            if name and not name.startswith("{"):
+                return name
+    return first
 
 
 def compress_code(
